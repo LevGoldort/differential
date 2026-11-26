@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Open an independent reviewer for a Bitbucket PR in a new tab of the current Warp window.
+
+  review-pr <repo> <PR#>            fetch, make a detached review worktree, open the reviewer
+  review-pr <repo> <PR#> --dry-run  print the plan and the reviewer prompt; change nothing
+  --new-window                      open via a launch config in a new window (fallback)
+  review-pr --done <repo> <PR#> [--dry-run]  close every reviewer of that PR (session, tab, worktree)
+  review-pr --sweep [--dry-run]               close every reviewer whose PR is merged or declined
+
+Every launch first sweeps, then closes the PR's older rounds, so the new reviewer is the only one.
+
+<repo> is the Bitbucket slug in the configured workspace, also the folder name of the main
+clone under paths.projects.
+A repeat review of a PR whose reviewer is still open, or whose worktree still exists, gets
+"<reviewer> PR-<n> #2" (#3, ...) and worktree <repo>-review-<n>-2.
+
+The tab starts in the worktree; the autostart hook (shell/autostart.zsh) sees .agent-autostart there,
+deletes it and runs the queued command from <paths.state>/autostart/<token>.zsh.
+Needs BITBUCKET_EMAIL and BITBUCKET_TOKEN in the environment.
+"""
+import base64
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import agent_config as cfg  # noqa: E402
+import warp_launch  # noqa: E402
+
+WORKSPACE = cfg.BITBUCKET_WORKSPACE
+JIRA_BROWSE = cfg.JIRA_BROWSE
+SKILL = cfg.TEAM["review_skill"]
+MARKER = cfg.MARKER
+MAX_SLOTS = 9
+
+HOME = pathlib.Path.home()
+PROJECTS = cfg.PROJECTS
+LIVE_SESSIONS = HOME / ".claude" / "sessions"
+CONFIG = cfg.WORK / "review-prompts"
+AUTOSTART = cfg.AUTOSTART
+
+
+def fetch_pr(repo, pr):
+    email, token = os.environ.get("BITBUCKET_EMAIL"), os.environ.get("BITBUCKET_TOKEN")
+    if not email or not token:
+        sys.exit("BITBUCKET_EMAIL and BITBUCKET_TOKEN must be set")
+    url = f"https://api.bitbucket.org/2.0/repositories/{WORKSPACE}/{repo}/pullrequests/{pr}"
+    req = urllib.request.Request(url, headers={
+        "Authorization": "Basic " + base64.b64encode(f"{email}:{token}".encode()).decode()})
+    try:
+        with urllib.request.urlopen(req) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        sys.exit(f"Bitbucket {e.code} for {repo} PR {pr}: {e.read().decode(errors='ignore')[:200]}")
+
+
+def jira_key(*texts):
+    for t in texts:
+        m = re.search(r"\b([A-Z][A-Z0-9]+-\d+)\b", (t or "").upper())
+        if m:
+            return m.group(1)
+    return None
+
+
+def live_session_named(name):
+    for f in LIVE_SESSIONS.glob("*.json"):
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if d.get("name") == name and pid_alive(d.get("pid")):
+            return True
+    return False
+
+
+def pid_alive(pid):
+    # A registry file can outlive its process after a crash; only a live pid counts.
+    if not isinstance(pid, int):
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), *args], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def pick_slot(repo, pr):
+    for k in range(1, MAX_SLOTS + 1):
+        name = cfg.reviewer_name(pr, k)
+        worktree = PROJECTS / (f"{repo}-review-{pr}" + ("" if k == 1 else f"-{k}"))
+        if not worktree.exists() and not live_session_named(name):
+            return name, worktree
+    sys.exit(f"all {MAX_SLOTS} review slots for {repo} PR {pr} are taken; clean up old reviews first")
+
+
+def build_plan(repo, pr):
+    d = fetch_pr(repo, pr)
+    if d.get("state") != "OPEN":
+        print(f"note: PR {pr} is {d.get('state')}", file=sys.stderr)
+    src, dst = d["source"]["branch"]["name"], d["destination"]["branch"]["name"]
+    name, worktree = pick_slot(repo, pr)
+    slug = worktree.name.removeprefix(f"{repo}-review-")
+    return {
+        "repo": repo,
+        "pr": pr,
+        "title": d["title"],
+        "url": d["links"]["html"]["href"],
+        "source": src,
+        "source_commit": d["source"]["commit"]["hash"],
+        "destination": dst,
+        "jira": jira_key(d["title"], src),
+        "clone": PROJECTS / repo,
+        "worktree": worktree,
+        "name": name,
+        "prompt_file": CONFIG / f"{repo}-PR-{slug}.md",
+    }
+
+
+def prompt(p):
+    jira = f"{p['jira']} ({JIRA_BROWSE}{p['jira']})" if p["jira"] else "none found in the title or branch; say so"
+    return f"""Use the {SKILL} skill to review this pull request.
+
+- PR: {p['url']} ({p['repo']} #{p['pr']}: {p['title']})
+- Jira: {jira}
+- Source branch: {p['source']} (head {p['source_commit']}), destination: {p['destination']}
+- Review worktree (detached at the PR head, your cwd): {p['worktree']}
+- Diff to review: git diff origin/{p['destination']}...HEAD
+
+Your session name is "{p['name']}". When done, send "{cfg.ORCHESTRATOR}" ONE line as the skill says.
+"""
+
+
+def q(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def claude_command(p):
+    return f"claude --name {q(p['name'])} \"$(cat {q(str(p['prompt_file']))})\""
+
+
+def queue_autostart(worktree, command):
+    # The marker holds only a token: a PR could commit its own marker, so the command lives outside the repo.
+    token = uuid.uuid4().hex
+    AUTOSTART.mkdir(parents=True, exist_ok=True)
+    script = AUTOSTART / f"{token}.zsh"
+    script.write_text(command + "\n")
+    script.chmod(0o600)
+    (worktree / MARKER).write_text(token + "\n")
+    return script
+
+
+def exclude_marker(worktree):
+    exclude = pathlib.Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"))
+    lines = exclude.read_text().splitlines() if exclude.exists() else []
+    if f"/{MARKER}" not in lines:
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("a") as fh:
+            fh.write(f"/{MARKER}\n")
+
+
+def open_tab(worktree):
+    subprocess.run(["open", "warp://action/new_tab?path=" + urllib.parse.quote(str(worktree))], check=True)
+
+
+def done(repo, pr, dry):
+    # Each slot: a live reviewer goes through close-session; a leftover worktree is removed alone.
+    close = [str(pathlib.Path(__file__).resolve().parent / "close-session")] + (["--dry-run"] if dry else [])
+    found = False
+    for k in range(1, MAX_SLOTS + 1):
+        name = cfg.reviewer_name(pr, k)
+        worktree = PROJECTS / (f"{repo}-review-{pr}" + ("" if k == 1 else f"-{k}"))
+        if live_session_named(name):
+            found = True
+            subprocess.run(close + [name], check=False)
+        elif worktree.exists():
+            found = True
+            subprocess.run(close + ["--worktree", str(worktree)], check=False)
+    if not found:
+        print(f"nothing to clean up for {repo} PR {pr}")
+
+
+REVIEW_DIR = re.compile(r"^(?P<repo>[a-z0-9-]+?)-review-(?P<pr>\d+)(-\d+)?$")
+
+
+def review_targets():
+    """(repo, pr) for every live reviewer and every review worktree folder."""
+    targets = set()
+    dirs = [pathlib.Path(d["cwd"]) for d in live_wilsons()] + list(PROJECTS.glob("*-review-*"))
+    for d in dirs:
+        m = REVIEW_DIR.match(d.name)
+        if m and d.parent == PROJECTS:
+            targets.add((m["repo"], int(m["pr"])))
+    return sorted(targets)
+
+
+def live_wilsons():
+    found = []
+    for f in LIVE_SESSIONS.glob("*.json"):
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if str(d.get("name", "")).startswith(f"{cfg.REVIEWER} PR-") and pid_alive(d.get("pid")):
+            found.append(d)
+    return found
+
+
+def sweep(dry):
+    for repo, pr in review_targets():
+        try:
+            state = fetch_pr(repo, pr).get("state")
+        except SystemExit as e:
+            print(f"sweep: skipped {repo} PR {pr}: {e}", file=sys.stderr)
+            continue
+        if state in ("MERGED", "DECLINED", "SUPERSEDED"):
+            print(f"sweep: {repo} PR {pr} is {state}")
+            done(repo, pr, dry)
+
+
+def main():
+    if "--sweep" in sys.argv[1:]:
+        return sweep("--dry-run" in sys.argv[1:])
+    args = [a for a in sys.argv[1:] if a not in ("--dry-run", "--new-window", "--done")]
+    dry = "--dry-run" in sys.argv[1:]
+    new_window = "--new-window" in sys.argv[1:]
+    if "--done" in sys.argv[1:] and len(args) == 2 and args[1].isdigit():
+        return done(args[0], int(args[1]), dry)
+    if len(args) != 2 or not args[1].isdigit():
+        sys.exit(__doc__)
+    sweep(dry)
+    done(args[0], int(args[1]), dry)  # older rounds of this PR; a dirty worktree keeps its slot
+    p = build_plan(args[0], int(args[1]))
+    if not (p["clone"] / ".git").exists():
+        sys.exit(f"no main clone at {p['clone']}")
+
+    print(f"PR        {p['url']}\nTitle     {p['title']}\nJira      {p['jira'] or '-'}")
+    print(f"Branches  {p['source']} -> {p['destination']} (head {p['source_commit']})")
+    print(f"Worktree  {p['worktree']} (detached)\nSession   {p['name']}\n")
+    if dry:
+        print("Would run:")
+        print(f"  git -C {p['clone']} fetch origin {p['source']} {p['destination']}")
+        print(f"  git -C {p['clone']} worktree add --detach {p['worktree']} origin/{p['source']}")
+        print(f"  write {p['prompt_file']}, {p['worktree'] / MARKER} and {AUTOSTART}/<token>.zsh:")
+        print(f"    {claude_command(p)}")
+        print(f"  open warp://action/new_tab?path={p['worktree']}")
+        print("\n--- reviewer prompt ---\n" + prompt(p))
+        return
+
+    git(p["clone"], "fetch", "-q", "origin", p["source"], p["destination"])
+    head = git(p["clone"], "rev-parse", f"origin/{p['source']}")
+    if not head.startswith(p["source_commit"]):
+        sys.exit(f"origin/{p['source']} is {head[:12]}, PR head is {p['source_commit']}; fetch again")
+    git(p["clone"], "worktree", "add", "--detach", str(p["worktree"]), head)
+    if (p["worktree"] / MARKER).exists():
+        sys.exit(f"the PR itself contains {MARKER}; not starting a reviewer in {p['worktree']}")
+
+    exclude_marker(p["worktree"])
+    CONFIG.mkdir(parents=True, exist_ok=True)
+    p["prompt_file"].write_text(prompt(p))
+    if new_window:
+        warp_launch.open_tab(p["name"], p["worktree"], claude_command(p))
+        print(f"opened {p['name']} in a new Warp window")
+        return
+    queue_autostart(p["worktree"], claude_command(p))
+    open_tab(p["worktree"])
+    print(f"opened {p['name']} in a new Warp tab")
+
+
+if __name__ == "__main__":
+    main()

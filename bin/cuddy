@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Open a product-acceptance agent for one Jira task, in a new tab of the current Warp window.
+
+  cuddy <KEY>                  write <paths.work>/<acceptance>-<KEY>[-k]/brief.md and open the session
+  cuddy <KEY> --dry-run        write the brief to the scratch path printed, show it; open nothing
+  cuddy <KEY> --new-window     open via a launch config in a new window (fallback)
+  cuddy --done <KEY>           close every acceptance round of KEY (session, tab, its worktrees)
+
+A new round first closes the older rounds' sessions; their folders (brief, findings, screenshots)
+stay, so the new round is "<acceptance> <KEY> #2" in <acceptance>-<KEY>-2, and so on.
+The brief holds the Jira issue (fetched through the Atlassian connector by a headless claude, since
+no Jira token is set), the spec-gaps and Figma links found in it, and the task's branches and PRs.
+Needs BITBUCKET_EMAIL and BITBUCKET_TOKEN.
+"""
+import base64
+import concurrent.futures
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+
+BIN = pathlib.Path(__file__).resolve().parent
+
+
+def load(name, file):
+    loader = importlib.machinery.SourceFileLoader(name, str(BIN / file))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+rp = load("review_pr", "review-pr")
+sys.path.insert(0, str(BIN))
+import agent_config as cfg  # noqa: E402
+import warp_launch  # noqa: E402
+
+CLOUD_ID = cfg.JIRA["cloud_id"]
+JIRA_BROWSE = cfg.JIRA_BROWSE
+WORKSPACE = cfg.BITBUCKET_WORKSPACE
+SKILL = cfg.TEAM["acceptance_skill"]
+JIRA_TOOL = cfg.JIRA["mcp_tool"]
+DESIGN_FIELD = cfg.JIRA.get("design_field") or None
+KEY_RE = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
+MAX_SLOTS = 9
+PROJECTS = rp.PROJECTS
+WORK = cfg.WORK
+JIRA_FIELDS = ["summary", "status", "issuetype", "assignee", "reporter", "description", "comment",
+               *([DESIGN_FIELD] if DESIGN_FIELD else []), "issuelinks", "parent", "subtasks", "fixVersions", "labels"]
+ARTIFACT_RE = re.compile(r"https://claude\.ai/(?:code/)?artifact/[A-Za-z0-9_-]+(?:\?[A-Za-z0-9_=&.-]+)?")
+FIGMA_RE = re.compile(r"https://(?:www\.)?figma\.com/[^\s\"'<>)\]]+")
+
+
+def slot(key, k):
+    name = f"{cfg.ACCEPTANCE} {key}" + ("" if k == 1 else f" #{k}")
+    folder = WORK / (f"{cfg.ACCEPTANCE_DIR_PREFIX}{key}" + ("" if k == 1 else f"-{k}"))
+    return name, folder
+
+
+# ---------- inputs ----------
+
+def fetch_jira(key):
+    """The raw getJiraIssue result, through a headless claude that may call only that tool."""
+    prompt = (f"Call {JIRA_TOOL} exactly once with cloudId {CLOUD_ID}, "
+              f"issueIdOrKey {key}, fields {json.dumps(JIRA_FIELDS)}. Then reply OK.")
+    with tempfile.TemporaryDirectory() as tmp:
+        r = subprocess.run(["claude", "-p", "--model", "haiku", "--allowedTools",
+                            JIRA_TOOL, "--output-format", "stream-json",
+                            "--verbose", prompt], cwd=tmp, capture_output=True, text=True, timeout=300)
+    for line in r.stdout.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("type") != "user":
+            continue
+        for c in e["message"].get("content", []):
+            if not isinstance(c, dict) or c.get("type") != "tool_result":
+                continue
+            body = c["content"] if isinstance(c["content"], str) else "".join(
+                x.get("text", "") for x in c["content"])
+            if body.strip().startswith("{"):
+                nodes = json.loads(body).get("issues", {}).get("nodes") or []
+                if nodes:
+                    return nodes[0]
+    sys.exit(f"could not fetch {key} from Jira (headless claude exit {r.returncode}): {r.stderr[-300:]}")
+
+
+def bitbucket(path):
+    req = urllib.request.Request(f"https://api.bitbucket.org/2.0/{path}", headers={
+        "Authorization": "Basic " + base64.b64encode(
+            f"{os.environ['BITBUCKET_EMAIL']}:{os.environ['BITBUCKET_TOKEN']}".encode()).decode()})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+    except urllib.error.HTTPError:
+        return {}
+
+
+def bitbucket_repos():
+    repos = []
+    for d in sorted(PROJECTS.iterdir()):
+        if (d / ".git").is_dir():
+            url = subprocess.run(["git", "-C", str(d), "remote", "get-url", "origin"],
+                                 capture_output=True, text=True).stdout.strip()
+            m = re.search(rf"bitbucket\.org[:/]{WORKSPACE}/([^/]+?)(?:\.git)?$", url)
+            if m:
+                repos.append((m.group(1), d))
+    return repos
+
+
+def code_for(key, repo, clone):
+    q = urllib.parse.quote
+    branches = bitbucket(f"repositories/{WORKSPACE}/{repo}/refs/branches?pagelen=50&q="
+                         + q(f'name ~ "{key}"')).get("values", [])
+    prs = bitbucket(f"repositories/{WORKSPACE}/{repo}/pullrequests?pagelen=50&state=OPEN&state=MERGED"
+                    "&state=DECLINED&q=" + q(f'source.branch.name ~ "{key}" OR title ~ "{key}"')).get("values", [])
+    remote = {b["name"] for b in branches}
+    local = subprocess.run(["git", "-C", str(clone), "for-each-ref", "--format=%(refname:short)",
+                            f"refs/heads/*{key}*", f"refs/heads/*{key.lower()}*"],
+                           capture_output=True, text=True).stdout.split()
+    return {
+        "branches": [(b["name"], b["target"]["hash"][:12], b["target"]["date"][:10]) for b in branches],
+        "prs": [(p["id"], p["state"], p["title"], p["source"]["branch"]["name"],
+                 p["destination"]["branch"]["name"], p["links"]["html"]["href"]) for p in prs],
+        "local_only": sorted(set(local) - remote),
+    }
+
+
+def find_code(key):
+    with concurrent.futures.ThreadPoolExecutor(12) as ex:
+        found = dict(zip([r for r, _ in bitbucket_repos()],
+                         ex.map(lambda rc: code_for(key, *rc), bitbucket_repos())))
+    return {r: c for r, c in found.items() if c["branches"] or c["prs"] or c["local_only"]}
+
+
+# ---------- brief ----------
+
+def links(text, rx):
+    return sorted({m.rstrip(".,;") for m in rx.findall(text or "")})
+
+
+def brief_md(key, issue, code):
+    f = issue["fields"]
+    comments = (f.get("comment") or {}).get("comments", [])
+    total = (f.get("comment") or {}).get("total", len(comments))
+    texts = [f.get("description") or ""] + [c.get("body") or "" for c in comments]
+    design = [d.get("url") for d in (f.get(DESIGN_FIELD) or [] if DESIGN_FIELD else []) if d.get("url")]
+    artifacts = sorted({a for t in texts for a in links(t, ARTIFACT_RE)})
+    figma = sorted(set(design) | {x for t in texts for x in links(t, FIGMA_RE)})
+    out = [
+        f"# {cfg.ACCEPTANCE} brief: {key}",
+        "",
+        f"- **Task:** [{key}]({JIRA_BROWSE}{key}) {f.get('summary', '')}",
+        f"- **Type / status:** {(f.get('issuetype') or {}).get('name', '-')} / {(f.get('status') or {}).get('name', '-')}",
+        f"- **Assignee:** {(f.get('assignee') or {}).get('displayName', '-')}",
+        f"- **Generated:** {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')} by cuddy",
+        "",
+        "## Spec-gaps pages (source of truth where they conflict with Jira)",
+        "",
+        *([f"- {a}" for a in artifacts] or ["- none linked"]),
+        "",
+        "Read each with the Artifact tool (`action: read`) and its answers with ArtifactData. "
+        "Figma links inside them are not listed below; collect them from the page.",
+        "",
+        "## Figma",
+        "",
+        *([f"- {x}" + (" (Jira Design field)" if x in design else "") for x in figma] or ["- none linked"]),
+        "",
+        "## Code under test",
+        "",
+    ]
+    if not code:
+        out.append(f"- No branch or PR mentions {key}. Stop and tell {cfg.ORCHESTRATOR}.")
+    for repo, c in sorted(code.items()):
+        out.append(f"### {repo}")
+        out += [f"- branch `{n}` @ `{h}` ({d})" for n, h, d in c["branches"]]
+        out += [f"- PR #{i} {s}: {t} (`{src}` → `{dst}`) {url}" for i, s, t, src, dst, url in c["prs"]]
+        out += [f"- local only, not pushed: `{n}` (ignore; test pushed heads)" for n in c["local_only"]]
+        out.append("")
+    links_out = [f"- {l['type']['outward']} {l['outwardIssue']['key']}" if "outwardIssue" in l
+                 else f"- {l['type']['inward']} {l['inwardIssue']['key']}" for l in f.get("issuelinks") or []]
+    if f.get("parent"):
+        links_out.insert(0, f"- parent {f['parent']['key']}")
+    links_out += [f"- sub-task {s['key']}" for s in f.get("subtasks") or []]
+    out += ["## Linked issues", "", *(links_out or ["- none"]), "",
+            "## Jira description (verbatim)", "", f.get("description") or "_empty_", "",
+            f"## Jira comments ({len(comments)} of {total}, verbatim, oldest first)", ""]
+    if total > len(comments):
+        out += [f"_Only {len(comments)} of {total} comments came back; read the rest in Jira._", ""]
+    for c in comments:
+        out += [f"### {(c.get('author') or {}).get('displayName', '?')}, {c.get('created', '')[:16]}", "",
+                c.get("body") or "", ""]
+    return "\n".join(out)
+
+
+# ---------- lifecycle ----------
+
+def live(name):
+    return rp.live_session_named(name)
+
+
+def done(key, dry):
+    close = [str(BIN / "close-session")] + (["--dry-run"] if dry else [])
+    found = False
+    for k in range(1, MAX_SLOTS + 1):
+        name, folder = slot(key, k)
+        if live(name):
+            found = True
+            subprocess.run(close + [name], check=False)
+        elif folder.exists():
+            found = True
+            subprocess.run(close + ["--worktree", str(folder)], check=False)
+    if not found:
+        print(f"nothing to clean up for {key}")
+
+
+def pick_slot(key):
+    for k in range(1, MAX_SLOTS + 1):
+        name, folder = slot(key, k)
+        if not folder.exists() and not live(name):
+            return name, folder
+    sys.exit(f"all {MAX_SLOTS} {cfg.ACCEPTANCE} slots for {key} are taken; clean up old rounds first")
+
+
+def prompt(key, name, brief):
+    return f"""Use the {SKILL} skill to check task {key} ({JIRA_BROWSE}{key}).
+
+- Brief: {brief}
+- Your working folder (cwd): {brief.parent}
+
+Your session name is "{name}". When done, send "{cfg.ORCHESTRATOR}" ONE line as the skill says.
+"""
+
+
+def main():
+    flags = {"--dry-run", "--new-window", "--done"}
+    args = [a for a in sys.argv[1:] if a not in flags]
+    dry, new_window = "--dry-run" in sys.argv, "--new-window" in sys.argv
+    if len(args) != 1 or not KEY_RE.match(args[0]):
+        sys.exit(__doc__)
+    key = args[0]
+    if "--done" in sys.argv:
+        return done(key, dry)
+    if not os.environ.get("BITBUCKET_EMAIL") or not os.environ.get("BITBUCKET_TOKEN"):
+        sys.exit("BITBUCKET_EMAIL and BITBUCKET_TOKEN must be set")
+
+    print(f"fetching {key} from Jira and searching {len(bitbucket_repos())} repos ...", file=sys.stderr)
+    brief = brief_md(key, fetch_jira(key), find_code(key))
+    if dry:
+        path = pathlib.Path(tempfile.gettempdir()) / f"cuddy-{key}-brief.md"
+        path.write_text(brief)
+        print(f"Brief written to {path} (dry run: no session closed or opened)\n")
+        print(brief)
+        return
+
+    # Older rounds go first, so a stale session never keeps servers or worktrees.
+    for k in range(1, MAX_SLOTS + 1):
+        old, _ = slot(key, k)
+        if live(old):
+            subprocess.run([str(BIN / "close-session"), old], check=False)
+    name, folder = pick_slot(key)
+    folder.mkdir(parents=True)
+    (folder / "brief.md").write_text(brief)
+    command = rp.claude_command({"name": name, "prompt_file": folder / "prompt.md"})
+    (folder / "prompt.md").write_text(prompt(key, name, folder / "brief.md"))
+    if new_window:
+        warp_launch.open_tab(name, folder, command)
+    else:
+        rp.queue_autostart(folder, command)
+        rp.open_tab(folder)
+    print(f"opened {name} in {folder}")
+
+
+if __name__ == "__main__":
+    main()

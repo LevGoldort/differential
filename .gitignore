@@ -1,0 +1,6 @@
+# Personal values, project-specific pieces and working notes never leave this machine.
+config.json
+private/
+work/
+.DS_Store
+__pycache__/

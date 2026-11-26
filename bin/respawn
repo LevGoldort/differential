@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Restart a team session from its handoff file, in a new tab of the current Warp window.
+
+  respawn <Name> [handoff-path]            stop the live session, open a fresh one, save the team
+  respawn <Name> [handoff-path] --dry-run  print the plan; change nothing
+  --new-window                             open via a launch config in a new window (fallback)
+
+<Name> is a worker or a "<reviewer> PR-<n>" session from config.json (never the orchestrator).
+The default handoff is <paths.work>/handoff-<name, lowercased, spaces as dashes>.md and must exist.
+The old tab closes too: after claude exits, its parent shell gets SIGHUP, but only if that shell is
+a login zsh whose parent is Warp and has no other children. If claude is already dead, its tab is
+left open (nothing then tells which shell was its) and the cwd comes from the stale registry file
+or <paths.state>/sessions.json.
+The new tab starts in the old session's cwd; the autostart hook (shell/autostart.zsh) sees .agent-autostart
+there, deletes it and runs the queued command from <paths.state>/autostart/<token>.zsh.
+"""
+import json
+import os
+import pathlib
+import re
+import signal
+import subprocess
+import sys
+import time
+import urllib.parse
+import uuid
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import agent_config as cfg  # noqa: E402
+import warp_launch  # noqa: E402
+
+TEAM = cfg.WORKERS
+WILSON = cfg.REVIEWER_RE
+MARKER = cfg.MARKER
+TERM_GRACE_S = 10
+REGISTER_WAIT_S = 90
+
+HOME = pathlib.Path.home()
+PROJECTS = cfg.PROJECTS
+LIVE_SESSIONS = HOME / ".claude" / "sessions"
+AUTOSTART = cfg.AUTOSTART
+SPRINT_TEAM = cfg.BIN / "sprint-team"
+SPRINT_STATE = cfg.STATE / "sessions.json"
+WARP_BINARY = cfg.WARP_BINARY
+
+
+def allowed(name):
+    return name in TEAM or bool(WILSON.match(name))
+
+
+def default_handoff(name):
+    return cfg.handoff_path(name)
+
+
+def pid_alive(pid):
+    if not isinstance(pid, int):
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def is_claude(pid):
+    r = subprocess.run(["ps", "-p", str(pid), "-o", "comm="], capture_output=True, text=True)
+    return os.path.basename(r.stdout.strip()) == "claude"
+
+
+def sessions_named(name):
+    found = []
+    for f in LIVE_SESSIONS.glob("*.json"):
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if d.get("name") == name:
+            found.append(d)
+    return found
+
+
+def live_sessions_named(name):
+    return [d for d in sessions_named(name) if pid_alive(d.get("pid"))]
+
+
+def dead_session_cwd(name):
+    stale = sorted(sessions_named(name), key=lambda d: d.get("updatedAt") or 0)
+    if stale:
+        return stale[-1]["cwd"], stale[-1].get("sessionId", "-")
+    try:
+        s = json.loads(SPRINT_STATE.read_text()).get(name) or {}
+    except (OSError, ValueError):
+        s = {}
+    return s.get("cwd"), s.get("id", "-")
+
+
+def ps(pid, field):
+    r = subprocess.run(["ps", "-p", str(pid), "-o", f"{field}="], capture_output=True, text=True)
+    return r.stdout.strip()
+
+
+def children(pid):
+    r = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
+    return {int(x) for x in r.stdout.split()}
+
+
+def tab_shell_of(pid):
+    """The Warp tab's login zsh that runs pid, or (None, reason)."""
+    shell = int(ps(pid, "ppid") or 0)
+    if shell <= 1:
+        return None, f"pid {pid} has no parent"
+    args = ps(shell, "args").split()
+    login = bool(args) and (args[0] == "-zsh" or (os.path.basename(args[0]) == "zsh" and "--login" in args and "-i" in args))
+    if not login:
+        return None, f"parent {shell} is not a login zsh ({' '.join(args[:3])})"
+    warp = ps(int(ps(shell, "ppid") or 0), "args").split()
+    if not warp or warp[0] != WARP_BINARY:
+        return None, f"parent of shell {shell} is not Warp"
+    extra = children(shell) - {pid}
+    if extra:
+        return None, f"shell {shell} has other children {sorted(extra)}"
+    return shell, None
+
+
+def close_tab_shell(shell, child):
+    # Recheck now the child is gone: same login zsh, still under Warp, nothing else running in it.
+    if pid_alive(child):
+        return f"pid {child} still alive; tab left open"
+    args = ps(shell, "args").split()
+    if not args or "zsh" not in args[0] or children(shell):
+        return f"shell {shell} changed or has children; tab left open"
+    os.kill(shell, signal.SIGHUP)
+    for _ in range(12):
+        if not pid_alive(shell):
+            return f"closed old tab (shell {shell})"
+        time.sleep(0.25)
+    return f"shell {shell} ignored SIGHUP; tab left open"
+
+
+def q(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def claude_command(name, handoff):
+    prompt = f"Read {handoff} and continue from it. Report to {cfg.ORCHESTRATOR} in one line when you're up."
+    return f"claude --name {q(name)} {q(prompt)}"
+
+
+def stop(pid):
+    os.kill(pid, signal.SIGTERM)
+    deadline = time.time() + TERM_GRACE_S
+    while time.time() < deadline:
+        if not pid_alive(pid):
+            return "TERM"
+        time.sleep(0.25)
+    os.kill(pid, signal.SIGKILL)
+    for _ in range(20):
+        if not pid_alive(pid):
+            return "KILL"
+        time.sleep(0.25)
+    sys.exit(f"pid {pid} survived SIGKILL; not opening a new session")
+
+
+def exclude_marker(cwd):
+    # Only matters if cwd is a git checkout; keeps the marker out of `git status` for its short life.
+    r = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return
+    exclude = pathlib.Path(r.stdout.strip())
+    lines = exclude.read_text().splitlines() if exclude.exists() else []
+    if f"/{MARKER}" not in lines:
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("a") as fh:
+            fh.write(f"/{MARKER}\n")
+
+
+def queue_autostart(cwd, command):
+    token = uuid.uuid4().hex
+    AUTOSTART.mkdir(parents=True, exist_ok=True)
+    script = AUTOSTART / f"{token}.zsh"
+    script.write_text(command + "\n")
+    script.chmod(0o600)
+    (cwd / MARKER).write_text(token + "\n")
+
+
+def wait_for_new(name, old_pid):
+    deadline = time.time() + REGISTER_WAIT_S
+    while time.time() < deadline:
+        if any(d.get("pid") != old_pid for d in live_sessions_named(name)):
+            return True
+        time.sleep(1)
+    return False
+
+
+def main():
+    dry = "--dry-run" in sys.argv[1:]
+    new_window = "--new-window" in sys.argv[1:]
+    args = [a for a in sys.argv[1:] if a not in ("--dry-run", "--new-window")]
+    if len(args) not in (1, 2):
+        sys.exit(__doc__)
+    name = args[0]
+    if not allowed(name):
+        sys.exit(f"refusing {name!r}: only {', '.join(TEAM)} or '{cfg.REVIEWER} PR-<n>' can be respawned")
+    handoff = pathlib.Path(args[1]).expanduser().resolve() if len(args) == 2 else default_handoff(name)
+    if not handoff.is_file():
+        sys.exit(f"handoff file missing: {handoff}")
+
+    live = [d for d in live_sessions_named(name) if is_claude(d["pid"])]
+    if len(live) > 1:
+        sys.exit(f"expected one live session named {name!r}, found {len(live)}")
+    if live:
+        pid, cwd, sid = live[0]["pid"], live[0]["cwd"], live[0]["sessionId"]
+        shell, why = tab_shell_of(pid)
+    else:
+        pid, shell, why = None, None, "claude already dead; can't tell which tab was its"
+        cwd, sid = dead_session_cwd(name)
+        if not cwd:
+            sys.exit(f"no live session named {name!r} and no saved cwd for it")
+    cwd = pathlib.Path(cwd)
+    if not cwd.is_dir():
+        sys.exit(f"session cwd {cwd} no longer exists")
+    if not new_window and (cwd / MARKER).exists():
+        sys.exit(f"{cwd / MARKER} already exists: another respawn is pending there")
+    command = claude_command(name, handoff)
+
+    print(f"Session  {name}  pid {pid or 'dead'}  id {sid}\nCwd      {cwd}\nHandoff  {handoff}")
+    print(f"Old tab  {'shell ' + str(shell) + ' gets SIGHUP' if shell else 'left open: ' + why}\n")
+    if dry:
+        print("Would run:")
+        if pid:
+            print(f"  kill -TERM {pid}  (KILL after {TERM_GRACE_S}s if still alive)")
+        if shell:
+            print(f"  kill -HUP {shell}  (rechecked after claude exits)")
+        if new_window:
+            print(f"  open {warp_launch.config_path(name)} (new window, cwd {cwd}):\n    {command}")
+        else:
+            print(f"  write {cwd / MARKER} and {AUTOSTART}/<token>.zsh:\n    {command}")
+            print(f"  open warp://action/new_tab?path={cwd}")
+        print(f"  wait up to {REGISTER_WAIT_S}s for the new {name!r} to register, then {SPRINT_TEAM} save")
+        return
+
+    if pid:
+        print(f"stopped pid {pid} with {stop(pid)}")
+    print(close_tab_shell(shell, pid) if shell else f"note: old tab left open ({why})")
+    if new_window:
+        warp_launch.open_tab(name, cwd, command)
+        print(f"opened {name} in a new Warp window")
+    else:
+        # The old tab's shell (if still open) runs its precmd hook as claude exits; queue only after that.
+        time.sleep(1.5)
+        exclude_marker(cwd)
+        queue_autostart(cwd, command)
+        subprocess.run(["open", "warp://action/new_tab?path=" + urllib.parse.quote(str(cwd))], check=True)
+        print(f"opened {name} in a new Warp tab")
+    if not wait_for_new(name, pid):
+        print(f"warning: no new {name!r} session after {REGISTER_WAIT_S}s; saving anyway", file=sys.stderr)
+    subprocess.run([str(SPRINT_TEAM), "save"], check=False)
+
+
+if __name__ == "__main__":
+    main()

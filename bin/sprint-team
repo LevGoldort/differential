@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Save and restore the Sprint team Warp tabs, each resuming its own Claude session.
+
+  sprint-team save           record the live sessions' ids and cwds by name
+  sprint-team open [--force] write the Warp launch config and open it (refuses
+                             while a team session is still running)
+  sprint-team show           print what open would launch
+
+Run it from Terminal or any launcher that runs a shell command (Spotlight
+needs a wrapper app for that). Warp doesn't have to be running.
+"""
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import urllib.parse
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import agent_config as cfg  # noqa: E402
+
+TEAM = [cfg.ORCHESTRATOR, *cfg.WORKERS]
+GROUP_NAME = cfg.GROUP_NAME
+GROUP_COLOR = cfg.GROUP_COLOR
+CONFIG_NAME = "sprint-team"
+
+HOME = pathlib.Path.home()
+STATE = cfg.STATE / "sessions.json"
+LIVE_SESSIONS = HOME / ".claude" / "sessions"
+PROJECTS = HOME / ".claude" / "projects"
+WARP_LAUNCH_DIR = HOME / ".warp" / "launch_configurations"
+
+
+def project_dir(cwd):
+    # Claude Code keys transcripts by cwd with every non-alphanumeric char turned into "-".
+    return PROJECTS / "".join(c if c.isalnum() else "-" for c in cwd)
+
+
+def live_sessions():
+    found = {}
+    for f in LIVE_SESSIONS.glob("*.json"):
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if d.get("name") in TEAM and pid_alive(d.get("pid")):
+            found[d["name"]] = {"id": d["sessionId"], "cwd": d["cwd"]}
+    return found
+
+
+def pid_alive(pid):
+    # A registry file can outlive its process after a crash; only a live pid counts.
+    if not isinstance(pid, int):
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def last_title(transcript):
+    title = None
+    with transcript.open(errors="ignore") as fh:
+        for line in fh:
+            if '"custom-title"' in line:
+                try:
+                    title = json.loads(line).get("customTitle") or title
+                except ValueError:
+                    pass
+    return title
+
+
+def find_by_title(name):
+    # Fallback when nothing was saved: newest transcript whose latest title is the name.
+    hits = []
+    for d in PROJECTS.iterdir():
+        for t in d.glob("*.jsonl"):
+            if last_title(t) == name:
+                hits.append(t)
+    if not hits:
+        return None
+    t = max(hits, key=lambda p: p.stat().st_mtime)
+    return {"id": t.stem, "cwd": None, "project": t.parent.name}
+
+
+def load_state():
+    return json.loads(STATE.read_text()) if STATE.exists() else {}
+
+
+def cmd_save():
+    live = live_sessions()
+    missing = [n for n in TEAM if n not in live]
+    state = load_state()
+    state.update(live)
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(state, indent=2) + "\n")
+    for n in TEAM:
+        print(f"{n:10} {state.get(n, {}).get('id', '-')}  {state.get(n, {}).get('cwd', '-')}")
+    if missing:
+        print("not running, kept previous value:", ", ".join(missing), file=sys.stderr)
+
+
+def resolve():
+    state, plan = load_state(), {}
+    for n in TEAM:
+        s = state.get(n)
+        if s and (project_dir(s["cwd"]) / f"{s['id']}.jsonl").exists():
+            plan[n] = s
+            continue
+        s = find_by_title(n)
+        if s is None:
+            sys.exit(f"no session found for {n!r}; run `sprint-team save` while it is running")
+        s["cwd"] = s["cwd"] or (state.get(n) or {}).get("cwd") or str(cfg.PROJECTS)
+        plan[n] = s
+    return plan
+
+
+def q(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def launch_yaml(plan):
+    # Shape copied from a config Warp saved itself: tabs point at tab_groups by index.
+    lines = [
+        "---",
+        f"name: {CONFIG_NAME}",
+        "active_window_index: 0",
+        "windows:",
+        "  - active_tab_index: 0",
+        "    tabs:",
+    ]
+    for n in TEAM:
+        s = plan[n]
+        lines += [
+            f"      - title: {q(n)}",
+            "        layout:",
+            f"          cwd: {s['cwd']}",
+            "          is_focused: true",
+            "          pane_mode: terminal",
+            "          commands:",
+            f"            - exec: claude --resume {s['id']} --name {q(n)}",
+            "        group: 0",
+        ]
+    lines += [
+        "    tab_groups:",
+        f"      - name: {GROUP_NAME}",
+        f"        color: {GROUP_COLOR}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def cmd_show():
+    print(launch_yaml(resolve()), end="")
+
+
+def cmd_open():
+    running = [n for n in TEAM if n in live_sessions()]
+    if running and "--force" not in sys.argv[2:]:
+        sys.exit(f"{', '.join(running)} still running — close their tabs first, "
+                 "or use `sprint-team open --force`")
+    path = WARP_LAUNCH_DIR / f"{CONFIG_NAME}.yaml"
+    WARP_LAUNCH_DIR.mkdir(parents=True, exist_ok=True)
+    path.write_text(launch_yaml(resolve()))
+    subprocess.run(["open", "warp://launch/" + urllib.parse.quote(path.name)], check=True)
+
+
+if __name__ == "__main__":
+    {"save": cmd_save, "open": cmd_open, "show": cmd_show}.get(
+        sys.argv[1] if len(sys.argv) > 1 else "", lambda: sys.exit(__doc__))()

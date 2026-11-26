@@ -1,0 +1,34 @@
+{
+  "paths": {
+    "projects": "~/Projects",
+    "work": "~/agent-team-work",
+    "state": "~/.config/agent-team"
+  },
+  "team": {
+    "orchestrator": "Lead",
+    "workers": [
+      "Worker A",
+      "Worker B"
+    ],
+    "reviewer": "Reviewer",
+    "acceptance": "Acceptance",
+    "acceptance_skill": "acceptance-check",
+    "review_skill": "pr-review-agent",
+    "human": "you",
+    "group_name": "Agent team",
+    "group_color": "blue"
+  },
+  "bitbucket": {
+    "workspace": "your-workspace"
+  },
+  "jira": {
+    "site": "your-site.atlassian.net",
+    "cloud_id": "<atlassian cloud id>",
+    "design_field": "",
+    "mcp_tool": "mcp__claude_ai_Atlassian__getJiraIssue"
+  },
+  "terminal": {
+    "app": "warp",
+    "warp_binary": "/Applications/Warp.app/Contents/MacOS/stable"
+  }
+}

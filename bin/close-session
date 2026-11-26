@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Close a team session and its Warp tab; for a reviewer or acceptance session, also clean up its worktrees.
+
+  close-session <Name> [--dry-run]               stop the session, close its tab (and worktrees)
+  close-session --worktree <path> [--dry-run]    only clean up a review worktree or acceptance folder
+
+<Name> is a worker, "<reviewer> PR-<n>" or "<acceptance> <KEY>" from config.json (never the orchestrator).
+For an acceptance session, processes still running inside its <acceptance>-<KEY> folder under
+paths.work (its servers) get SIGTERM, then
+every detached, clean worktree inside the folder is removed; the folder (brief, findings) stays.
+The tab closes only if its shell passes respawn's check (login zsh under Warp, no other children). A review worktree is
+removed only if it is a detached <repo>-review-<n>[-k] worktree with no uncommitted changes.
+"""
+import importlib.machinery
+import importlib.util
+import pathlib
+import os
+import re
+import signal
+import subprocess
+import time
+import sys
+
+BIN = pathlib.Path(__file__).resolve().parent
+_loader = importlib.machinery.SourceFileLoader("respawn", str(BIN / "respawn"))
+_spec = importlib.util.spec_from_loader("respawn", _loader)
+rs = importlib.util.module_from_spec(_spec)
+_loader.exec_module(rs)
+sys.path.insert(0, str(BIN))
+import agent_config as cfg  # noqa: E402
+
+REVIEW_DIR = re.compile(r"^[a-z0-9-]+-review-\d+(-\d+)?$")
+CUDDY_DIR = re.compile(rf"^{re.escape(cfg.ACCEPTANCE_DIR_PREFIX)}[A-Z][A-Z0-9]+-\d+(-\d+)?$")
+CUDDY = cfg.ACCEPTANCE_RE
+
+
+def allowed(name):
+    return rs.allowed(name) or bool(CUDDY.match(name))
+
+
+def git(cwd, *args, check=True):
+    r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def check_review_worktree(path, inside_cuddy=False):
+    """Return the main clone of a removable review worktree, or raise with the reason."""
+    path = pathlib.Path(path).resolve()
+    if inside_cuddy:
+        if not CUDDY_DIR.match(path.parent.name) or path.parent.parent != cfg.WORK:
+            raise RuntimeError(f"{path} is not inside an acceptance folder under {cfg.WORK}")
+    elif path.parent != rs.PROJECTS or not REVIEW_DIR.match(path.name):
+        raise RuntimeError(f"{path} is not a <repo>-review-<n> folder under {rs.PROJECTS}")
+    if not (path / ".git").is_file():
+        raise RuntimeError(f"{path} is not a git worktree")
+    if git(path, "rev-parse", "--abbrev-ref", "HEAD") != "HEAD":
+        raise RuntimeError(f"{path} is on a branch, not detached")
+    dirty = git(path, "status", "--porcelain")
+    if dirty:
+        raise RuntimeError(f"{path} has uncommitted changes:\n{dirty}")
+    return pathlib.Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")).parent
+
+
+def procs_inside(folder):
+    """Pids whose cwd is inside folder (an acceptance session's servers)."""
+    r = subprocess.run(["lsof", "-a", "-d", "cwd", "-u", str(os.getuid()), "-Fpn"], capture_output=True, text=True)
+    pids, pid = [], None
+    for line in r.stdout.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+        elif line.startswith("n") and pid and (line[1:] + "/").startswith(str(folder) + "/"):
+            pids.append(pid)
+    # Never a Warp tab's own shell, even if it sits in the folder.
+    tab_shells = {p for p in pids if rs.ps(int(rs.ps(p, "ppid") or 0), "args").split()[:1] == [rs.WARP_BINARY]}
+    return sorted(set(pids) - tab_shells - {os.getpid()})
+
+
+def clean_cuddy_folder(folder, dry):
+    folder = pathlib.Path(folder).resolve()
+    if folder.parent != cfg.WORK or not CUDDY_DIR.match(folder.name):
+        return [f"kept: {folder} is not an acceptance folder under {cfg.WORK}"]
+    if not folder.is_dir():
+        return [f"nothing to clean: {folder} does not exist"]
+    out, pids = [], procs_inside(folder)
+    if pids:
+        out.append(("would stop" if dry else "stopping") + f" processes in {folder}: {pids}")
+        if not dry:
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            time.sleep(3)
+    for sub in sorted(folder.iterdir()):
+        if (sub / ".git").is_file():
+            out.append(remove_review_worktree(sub, dry, inside_cuddy=True))
+    return out or [f"nothing to clean in {folder}"]
+
+
+def remove_review_worktree(path, dry, inside_cuddy=False):
+    try:
+        clone = check_review_worktree(path, inside_cuddy)
+    except RuntimeError as e:
+        return f"worktree kept: {e}"
+    if dry:
+        return f"would run: git -C {clone} worktree remove --force {path} && git worktree prune"
+    git(clone, "worktree", "remove", "--force", str(path))
+    git(clone, "worktree", "prune")
+    return f"removed worktree {path}"
+
+
+def close(name, dry):
+    if not allowed(name):
+        sys.exit(f"refusing {name!r}: only {', '.join(rs.TEAM)}, '{cfg.REVIEWER} PR-<n>' or "
+                 f"'{cfg.ACCEPTANCE} <KEY>' can be closed")
+    live = [d for d in rs.live_sessions_named(name) if rs.is_claude(d["pid"])]
+    if len(live) != 1:
+        sys.exit(f"expected one live session named {name!r}, found {len(live)}")
+    pid, cwd = live[0]["pid"], pathlib.Path(live[0]["cwd"])
+    shell, why = rs.tab_shell_of(pid)
+    wilson, cuddy = bool(rs.WILSON.match(name)), bool(CUDDY.match(name))
+    print(f"Session  {name}  pid {pid}  id {live[0]['sessionId']}\nCwd      {cwd}")
+    print(f"Tab      {'shell ' + str(shell) + ' gets SIGHUP' if shell else 'left open: ' + why}")
+    if dry:
+        print(f"would run: kill -TERM {pid}" + (f", then kill -HUP {shell}" if shell else ""))
+        if wilson:
+            print(remove_review_worktree(cwd, dry=True))
+        if cuddy:
+            print("\n".join(clean_cuddy_folder(cwd, dry=True)))
+        return
+    print(f"stopped pid {pid} with {rs.stop(pid)}")
+    print(rs.close_tab_shell(shell, pid) if shell else f"note: tab left open ({why})")
+    if wilson:
+        print(remove_review_worktree(cwd, dry=False))
+    if cuddy:
+        print("\n".join(clean_cuddy_folder(cwd, dry=False)))
+
+
+def main():
+    dry = "--dry-run" in sys.argv[1:]
+    args = [a for a in sys.argv[1:] if a != "--dry-run"]
+    if len(args) == 2 and args[0] == "--worktree":
+        path = pathlib.Path(args[1]).expanduser().resolve()
+        if CUDDY_DIR.match(path.name):
+            print("\n".join(clean_cuddy_folder(path, dry)))
+        else:
+            print(remove_review_worktree(path, dry))
+    elif len(args) == 1 and not args[0].startswith("-"):
+        close(args[0], dry)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()
