@@ -26,7 +26,26 @@ transcript titles, which are not a documented interface and may change between r
 | `claude/CLAUDE.team.md` | team rules for `~/.claude/CLAUDE.md` |
 | `skills/` | `pr-review-agent`, `spec-gaps`, `cleanup-worktrees` |
 
-## Setup
+## New machine in 2 commands
+
+```bash
+git clone <repo-url> ~/Documents/agent-team
+~/Documents/agent-team/install.sh
+```
+
+The installer asks before each Homebrew install (Command Line Tools, Homebrew, Warp, Claude Code,
+jq) and asks the questions that fill `config.json`: projects folder, notes folder, Bitbucket
+workspace, Jira site, team names. If `BITBUCKET_EMAIL` and `BITBUCKET_TOKEN` aren't in your
+environment it asks for them and keeps them in `~/.config/agent-team/secrets.env` (mode 600,
+outside the repo). Then open a new Warp tab.
+
+- `--dry-run` prints every step and changes nothing.
+- Re-running is safe: links are refreshed, `~/.zshrc` and `~/.claude/CLAUDE.md` get one marked
+  `agent-team` block that is replaced rather than appended again, and `~/.claude/settings.json`
+  only gains the missing `statusLine` and hooks (backed up first; existing keys are kept).
+- `--reconfigure` asks the config questions again; `--yes` takes defaults without asking.
+
+## Manual setup
 
 1. `cp config.example.json config.json` and fill it in (or point `$AGENT_TEAM_CONFIG` elsewhere).
 2. Put `bin/` on your `PATH` (symlinks into `~/bin` work).

@@ -76,6 +76,8 @@ def last_title(transcript):
 def find_by_title(name):
     # Fallback when nothing was saved: newest transcript whose latest title is the name.
     hits = []
+    if not PROJECTS.is_dir():
+        return None
     for d in PROJECTS.iterdir():
         for t in d.glob("*.jsonl"):
             if last_title(t) == name:
