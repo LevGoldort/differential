@@ -1,8 +1,10 @@
-# agent-team
+# differential
 
 A small toolkit for running a named team of Claude Code sessions in Warp tabs: an orchestrator,
 workers, an independent PR reviewer and a product-acceptance checker, each restartable from a
 handoff file.
+
+Agent names are an homage to House M.D.; no affiliation.
 
 **Platform:** macOS, Warp, zsh, Bitbucket Cloud, Jira Cloud (through the claude.ai Atlassian
 connector). The scripts read Claude Code's session registry (`~/.claude/sessions/*.json`) and
@@ -24,13 +26,14 @@ transcript titles, which are not a documented interface and may change between r
 | `claude/hooks/warp-status.sh` | Warp tab badges when a session waits for input |
 | `claude/settings.example.json` | the `statusLine` and `hooks` blocks to merge into `~/.claude/settings.json` |
 | `claude/CLAUDE.team.md` | team rules for `~/.claude/CLAUDE.md` |
-| `skills/` | `pr-review-agent`, `spec-gaps`, `cleanup-worktrees` |
+| `skills/` | `pr-review-agent` (Wilson), `cuddy` (acceptance), `spec-gaps`, `cleanup-worktrees` |
+| `acceptance-setup.example.md` | how Cuddy runs your apps; copy it and point `acceptance.setup_file` at the copy |
 
 ## New machine in 2 commands
 
 ```bash
-git clone <repo-url> ~/Documents/agent-team
-~/Documents/agent-team/install.sh
+git clone https://github.com/LevGoldort/differential.git ~/Documents/differential
+~/Documents/differential/install.sh
 ```
 
 The installer asks before each Homebrew install (Command Line Tools, Homebrew, Warp, Claude Code,
@@ -45,6 +48,14 @@ outside the repo). Then open a new Warp tab.
   only gains the missing `statusLine` and hooks (backed up first; existing keys are kept).
 - `--reconfigure` asks the config questions again; `--yes` takes defaults without asking.
 
+## After the installer
+
+1. Run `claude` once and log in.
+2. At claude.ai > Settings > Connectors, connect **Atlassian** (Jira, used by `cuddy`,
+   `spec-gaps` and `cleanup-worktrees`) and, for design checks, **Figma**.
+3. For `cuddy`, copy `acceptance-setup.example.md`, describe how to run your apps, and set
+   `acceptance.setup_file` in `config.json` to the copy.
+
 ## Manual setup
 
 1. `cp config.example.json config.json` and fill it in (or point `$AGENT_TEAM_CONFIG` elsewhere).
@@ -56,7 +67,11 @@ outside the repo). Then open a new Warp tab.
 6. Export `BITBUCKET_EMAIL` and `BITBUCKET_TOKEN` (keychain or a secrets manager; never commit
    them).
 
-`cuddy` needs an acceptance skill named by `team.acceptance_skill`; none ships here yet.
+If Jira stores design links in a custom field, set `jira.design_field` in your local
+`config.json` for `cuddy` and `spec-gaps`.
+
+`cuddy` uses the skill named by `team.acceptance_skill` (`cuddy` ships here) and the
+setup file named by `acceptance.setup_file`.
 
 ## Never committed
 

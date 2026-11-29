@@ -5,17 +5,18 @@
     "state": "~/.config/agent-team"
   },
   "team": {
-    "orchestrator": "Lead",
+    "orchestrator": "Dr House",
     "workers": [
-      "Worker A",
-      "Worker B"
+      "Chase",
+      "Cameron",
+      "Foreman"
     ],
-    "reviewer": "Reviewer",
-    "acceptance": "Acceptance",
-    "acceptance_skill": "acceptance-check",
+    "reviewer": "Wilson",
+    "acceptance": "Cuddy",
+    "acceptance_skill": "cuddy",
     "review_skill": "pr-review-agent",
     "human": "you",
-    "group_name": "Agent team",
+    "group_name": "differential",
     "group_color": "blue"
   },
   "bitbucket": {
@@ -30,5 +31,8 @@
   "terminal": {
     "app": "warp",
     "warp_binary": "/Applications/Warp.app/Contents/MacOS/stable"
+  },
+  "acceptance": {
+    "setup_file": "~/agent-team-work/acceptance-setup.md"
   }
 }
