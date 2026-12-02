@@ -15,6 +15,10 @@
     "acceptance": "Cuddy",
     "acceptance_skill": "cuddy",
     "review_skill": "pr-review-agent",
+    "explainer": "Masters",
+    "explainer_skill": "masters",
+    "self_qa": "Taub",
+    "self_qa_skill": "taub",
     "human": "you",
     "group_name": "differential",
     "group_color": "blue"
@@ -34,5 +38,8 @@
   },
   "acceptance": {
     "setup_file": "~/agent-team-work/acceptance-setup.md"
+  },
+  "self_qa": {
+    "setup_file": "~/agent-team-work/self-qa-setup.md"
   }
 }

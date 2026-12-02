@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Open a read-only Q&A session about one Jira task (the explainer), in a new tab of the current Warp window.
+
+  masters <KEY>                 assemble inputs under <paths.work>/<explainer>-<KEY>[-k]/ and open the session
+  masters <KEY> --page <url>    use <url> as the masters explainer page link (else it is searched for)
+  masters <KEY> --dry-run       build the brief + plan, print them; open nothing, make no worktrees
+  masters <KEY> --new-window    open via a launch config in a new window (fallback)
+  masters --done <KEY>          close every explainer round of KEY (session, tab, its worktrees)
+
+The session is for the human to ask what the code does and why. It is read-only: no code changes, no pushes,
+no Jira/PR posts, no DB writes. It gets the Jira ticket + comments, the ticket's PRs across repos (each
+checked out detached at the PR head in its own worktree inside the folder), the masters page link if one
+exists, and the work/ files for the key (plan, decisions/review pages, cuddy findings, handoff sections).
+
+A new round first closes older rounds' sessions; their folders stay, so the new round is
+"<explainer> <KEY> #2" in <explainer>-<KEY>-2, and so on. Needs BITBUCKET_EMAIL and BITBUCKET_TOKEN.
+"""
+import importlib.machinery
+import importlib.util
+import datetime
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+BIN = pathlib.Path(__file__).resolve().parent
+
+
+def load(name, file):
+    loader = importlib.machinery.SourceFileLoader(name, str(BIN / file))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+rp = load("review_pr", "review-pr")
+cud = load("cuddy", "cuddy")
+sys.path.insert(0, str(BIN))
+import agent_config as cfg  # noqa: E402
+import warp_launch  # noqa: E402
+
+JIRA_BROWSE = cud.JIRA_BROWSE
+KEY_RE = cud.KEY_RE
+MAX_SLOTS = cud.MAX_SLOTS
+WORK = cfg.WORK
+PROJECTS = cfg.PROJECTS
+ARTIFACT_RE = cud.ARTIFACT_RE
+NAME = cfg.EXPLAINER
+HUMAN = cfg.HUMAN
+SRC_URL = f"https://bitbucket.org/{cfg.BITBUCKET_WORKSPACE}/<repo>/src/<hash>/<path>#lines-<a>:<b>"
+
+
+def slot(key, k):
+    name = f"{NAME} {key}" + ("" if k == 1 else f" #{k}")
+    folder = WORK / (f"{cfg.dir_prefix(NAME)}{key}" + ("" if k == 1 else f"-{k}"))
+    return name, folder
+
+
+def live(name):
+    return rp.live_session_named(name)
+
+
+# ---------- inputs ----------
+
+def pick_pr_branch(repo, c):
+    """The branch to check out for a repo: the newest PR's source branch, else the key branch."""
+    if c["prs"]:
+        newest = max(c["prs"], key=lambda p: p[0])  # highest PR id
+        src = newest[3]
+        for name, h, d in c["branches"]:
+            if name == src:
+                return src, h, newest
+        return src, None, newest
+    if c["branches"]:
+        name, h, d = c["branches"][0]
+        return name, h, None
+    return None, None, None
+
+
+def make_worktrees(folder, code, dry):
+    """One detached worktree per repo at the PR head, inside the session folder. Lenient per repo."""
+    made, notes = [], []
+    for repo, c in sorted(code.items()):
+        branch, _, pr = pick_pr_branch(repo, c)
+        clone = PROJECTS / repo
+        wt = folder / repo
+        if not branch:
+            notes.append(f"{repo}: no branch/PR for the key, skipped")
+            continue
+        if not (clone / ".git").exists():
+            notes.append(f"{repo}: no local clone at {clone}, skipped")
+            continue
+        if dry:
+            made.append((repo, branch, "(dry)", wt, pr))
+            continue
+        try:
+            rp.git(clone, "fetch", "-q", "origin", branch)
+            head = rp.git(clone, "rev-parse", f"origin/{branch}")
+            rp.git(clone, "worktree", "add", "--detach", str(wt), head)
+            made.append((repo, branch, head[:12], wt, pr))
+        except Exception as e:
+            notes.append(f"{repo}: worktree failed ({str(e)[:120]}), skipped")
+    return made, notes
+
+
+def find_page(key, override):
+    if override:
+        return [override], "given with --page"
+    found = set()
+    for p in WORK.rglob("*"):
+        if not p.is_file():
+            continue
+        name = p.name.lower()
+        hit = key.lower() in name or name.startswith("handoff-") or name.startswith(cfg.dir_prefix(NAME))
+        if not hit:
+            continue
+        try:
+            text = p.read_text(errors="ignore")
+        except OSError:
+            continue
+        # Only keep links from blocks that mention the key, so a handoff's other tickets don't leak in.
+        if key.lower() in name:
+            found |= {m.rstrip(".,);") for m in ARTIFACT_RE.findall(text)}
+        else:
+            for m in re.finditer(re.escape(key), text):
+                window = text[max(0, m.start() - 400): m.end() + 400]
+                found |= {u.rstrip(".,);") for u in ARTIFACT_RE.findall(window)}
+    return sorted(found), "searched work/ files and handoffs"
+
+
+def work_files(key):
+    out = []
+    plan = WORK / f"{key}-plan.md"
+    if plan.exists():
+        out.append(("plan", plan))
+    for g in sorted(WORK.glob(f"{key}-*")):
+        if g.is_file() and g != plan and re.search(r"(decision|review|gap|spec)", g.name, re.I):
+            out.append(("decisions/review", g))
+    for fnd in sorted(WORK.glob(f"{cfg.ACCEPTANCE_DIR_PREFIX}{key}*/findings.md")):
+        out.append(("acceptance findings", fnd))
+    for h in sorted(WORK.glob("handoff-*.md")):
+        try:
+            if key in h.read_text(errors="ignore"):
+                out.append(("handoff mentions key", h))
+        except OSError:
+            pass
+    return out
+
+
+# ---------- brief ----------
+
+def brief_md(key, issue, code, worktrees, wt_notes, pages, page_how, wfiles):
+    f = issue["fields"]
+    comments = (f.get("comment") or {}).get("comments", [])
+    total = (f.get("comment") or {}).get("total", len(comments))
+    out = [
+        f"# {NAME} brief: {key}",
+        "",
+        f"- **Task:** [{key}]({JIRA_BROWSE}{key}) {f.get('summary', '')}",
+        f"- **Type / status:** {(f.get('issuetype') or {}).get('name', '-')} / {(f.get('status') or {}).get('name', '-')}",
+        f"- **Assignee:** {(f.get('assignee') or {}).get('displayName', '-')}",
+        f"- **Generated:** {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')} by masters",
+        "",
+        "## Explainer / decision pages (candidate claude.ai links for this task)",
+        "",
+        *([f"- {u}" for u in pages] or [f"- none found ({page_how}); pass one with --page if it exists"]),
+        "",
+        "## Code — PR heads checked out as worktrees (read-only, detached)",
+        "",
+    ]
+    if not code:
+        out.append(f"- No branch or PR mentions {key}.")
+    for repo, branch, head, wt, pr in worktrees:
+        prtxt = f" — PR #{pr[0]} {pr[1]}: {pr[2]} {pr[5]}" if pr else " — no PR, branch head"
+        out.append(f"- **{repo}** `{branch}` @ `{head}` → `{wt}`{prtxt}")
+    out += [f"- {n}" for n in wt_notes]
+    out += ["", "## Diffs to read (per worktree)", "",
+            "For each worktree: `git -C <worktree> diff origin/<base>...HEAD` (base is usually `develop`). "
+            f"Cite `file:line` and link Bitbucket at the commit (`{SRC_URL}`).", ""]
+    out += ["## Work files for this task", ""]
+    out += [f"- {label}: `{p}`" for label, p in wfiles] or ["- none found"]
+    out += ["", "## Jira description (verbatim)", "", f.get("description") or "_empty_", "",
+            f"## Jira comments ({len(comments)} of {total}, verbatim, oldest first)", ""]
+    if total > len(comments):
+        out += [f"_Only {len(comments)} of {total} comments came back; read the rest in Jira._", ""]
+    for c in comments:
+        out += [f"### {(c.get('author') or {}).get('displayName', '?')}, {c.get('created', '')[:16]}", "",
+                c.get("body") or "", ""]
+    return "\n".join(out)
+
+
+def prompt(key, name, folder):
+    return f"""You are "{name}", a READ-ONLY session that answers {HUMAN}'s questions about task {key}
+({JIRA_BROWSE}{key}): what the code does and why. You are not making changes and not writing a report.
+
+- Brief (Jira, PRs, worktrees, page link, work files): {folder / 'brief.md'}
+- Your working folder (cwd): {folder}. The PR heads are checked out as detached worktrees in subfolders here.
+
+How to work:
+- Read the real diffs in the worktrees before answering; never answer the behaviour from memory.
+- Answer in {HUMAN}'s language, briefly. Cite `file:line` and link Bitbucket at the commit
+  (`{SRC_URL}`).
+- Explain WHAT it does and, where it is recorded, WHY (Jira, the decisions/spec pages, the plan,
+  acceptance findings). If the "why" is not recorded anywhere, say so plainly and suggest asking the
+  owner via {cfg.ORCHESTRATOR} — do not invent a rationale.
+- The `{cfg.EXPLAINER_SKILL}` skill can turn this into a one-page explainer if {HUMAN} asks; otherwise just answer.
+
+Hard rules: read-only. No code changes, no commits, no pushes, no Jira or PR comments, no DB writes,
+no settings changes. Never print secrets or tokens.
+"""
+
+
+# ---------- lifecycle ----------
+
+def done(key, dry):
+    close = [str(BIN / "close-session")] + (["--dry-run"] if dry else [])
+    found = False
+    for k in range(1, MAX_SLOTS + 1):
+        name, folder = slot(key, k)
+        if live(name):
+            found = True
+            subprocess.run(close + [name], check=False)
+        elif folder.exists():
+            found = True
+            subprocess.run(close + ["--worktree", str(folder)], check=False)
+    if not found:
+        print(f"nothing to clean up for {key}")
+
+
+def pick_slot(key):
+    for k in range(1, MAX_SLOTS + 1):
+        name, folder = slot(key, k)
+        if not folder.exists() and not live(name):
+            return name, folder
+    sys.exit(f"all {MAX_SLOTS} {NAME} slots for {key} are taken; clean up old rounds first")
+
+
+def main():
+    flags = {"--dry-run", "--new-window", "--done"}
+    argv = sys.argv[1:]
+    page = None
+    if "--page" in argv:
+        i = argv.index("--page")
+        page = argv[i + 1] if i + 1 < len(argv) else None
+        argv = argv[:i] + argv[i + 2:]
+    args = [a for a in argv if a not in flags]
+    dry, new_window = "--dry-run" in sys.argv, "--new-window" in sys.argv
+    if len(args) != 1 or not KEY_RE.match(args[0]):
+        sys.exit(__doc__)
+    key = args[0]
+    if "--done" in sys.argv:
+        return done(key, dry)
+    if not os.environ.get("BITBUCKET_EMAIL") or not os.environ.get("BITBUCKET_TOKEN"):
+        sys.exit("BITBUCKET_EMAIL and BITBUCKET_TOKEN must be set")
+
+    print(f"fetching {key} from Jira and searching {len(cud.bitbucket_repos())} repos ...", file=sys.stderr)
+    issue = cud.fetch_jira(key)
+    code = cud.find_code(key)
+    pages, page_how = find_page(key, page)
+    wfiles = work_files(key)
+
+    if dry:
+        worktrees, wt_notes = make_worktrees(WORK / "x", code, dry=True)
+        brief = brief_md(key, issue, code, worktrees, wt_notes, pages, page_how, wfiles)
+        path = pathlib.Path(tempfile.gettempdir()) / f"masters-{key}-brief.md"
+        path.write_text(brief)
+        print(f"Brief written to {path} (dry run: no worktree, session, or tab)\n")
+        print(brief)
+        return
+
+    # Older rounds go first, so a stale session never keeps worktrees.
+    for k in range(1, MAX_SLOTS + 1):
+        old, _ = slot(key, k)
+        if live(old):
+            subprocess.run([str(BIN / "close-session"), old], check=False)
+    name, folder = pick_slot(key)
+    folder.mkdir(parents=True)
+    worktrees, wt_notes = make_worktrees(folder, code, dry=False)
+    (folder / "brief.md").write_text(
+        brief_md(key, issue, code, worktrees, wt_notes, pages, page_how, wfiles))
+    (folder / "prompt.md").write_text(prompt(key, name, folder))
+    command = rp.claude_command({"name": name, "prompt_file": folder / "prompt.md"})
+    if new_window:
+        warp_launch.open_tab(name, folder, command)
+    else:
+        rp.queue_autostart(folder, command)
+        rp.open_tab(folder)
+    print(f"opened {name} in {folder} ({len(worktrees)} worktree(s))")
+    for n in wt_notes:
+        print("  note:", n)
+
+
+if __name__ == "__main__":
+    main()

@@ -27,7 +27,7 @@ STATE_DIR="$HOME/.config/agent-team"
 SECRETS="$STATE_DIR/secrets.env"
 BLOCK_START="# >>> agent-team >>>"
 BLOCK_END="# <<< agent-team <<<"
-TOOLS=(sprint-team respawn close-session review-pr cuddy)
+TOOLS=(sprint-team respawn close-session review-pr cuddy masters taub)
 
 say()  { printf '\033[1m==>\033[0m %s\n' "$*"; }
 note() { printf '    %s\n' "$*"; }

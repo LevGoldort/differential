@@ -1,8 +1,8 @@
 # differential
 
 A small toolkit for running a named team of Claude Code sessions in Warp tabs: an orchestrator,
-workers, an independent PR reviewer and a product-acceptance checker, each restartable from a
-handoff file.
+workers, an independent PR reviewer, a product-acceptance checker, an explainer and a self-QA
+agent, each restartable from a handoff file.
 
 Agent names are an homage to House M.D.; no affiliation.
 
@@ -19,6 +19,8 @@ transcript titles, which are not a documented interface and may change between r
 | `bin/close-session` | stop a session, close its tab, remove its review worktrees |
 | `bin/review-pr` | open an independent reviewer for a PR in a detached worktree |
 | `bin/cuddy` | open a product-acceptance session for a Jira task, with a generated brief |
+| `bin/masters` | open a read-only Q&A session about a Jira task, its PR heads checked out |
+| `bin/taub` | open a self-QA session for a Jira task: plan, staging run, production checklist |
 | `bin/warp_launch.py` | open one Warp tab running a command (fallback path) |
 | `bin/agent_config.py` | loads `config.json` |
 | `shell/autostart.zsh` | precmd hook that runs the session queued for a new tab |
@@ -26,8 +28,9 @@ transcript titles, which are not a documented interface and may change between r
 | `claude/hooks/warp-status.sh` | Warp tab badges when a session waits for input |
 | `claude/settings.example.json` | the `statusLine` and `hooks` blocks to merge into `~/.claude/settings.json` |
 | `claude/CLAUDE.team.md` | team rules for `~/.claude/CLAUDE.md` |
-| `skills/` | `pr-review-agent` (Wilson), `cuddy` (acceptance), `spec-gaps`, `cleanup-worktrees` |
+| `skills/` | `pr-review-agent` (Wilson), `cuddy` (acceptance), `masters` (explainer page), `taub` (self-QA), `spec-gaps`, `cleanup-worktrees` |
 | `acceptance-setup.example.md` | how Cuddy runs your apps; copy it and point `acceptance.setup_file` at the copy |
+| `self-qa-setup.example.md` | staging URL and read-only production DB for Taub; copy it and point `self_qa.setup_file` at the copy |
 
 ## New machine in 2 commands
 
@@ -72,6 +75,26 @@ If Jira stores design links in a custom field, set `jira.design_field` in your l
 
 `cuddy` uses the skill named by `team.acceptance_skill` (`cuddy` ships here) and the
 setup file named by `acceptance.setup_file`.
+
+## The team
+
+| Name | Role | Started by |
+|---|---|---|
+| Dr House | orchestrator: relays between the human and the team | you |
+| Chase, Cameron, Foreman | workers: build tasks, each in its own worktree | you, `respawn` |
+| Wilson | independent PR review | `review-pr <PR>` |
+| Cuddy | product acceptance in the running app | `cuddy <KEY>` |
+| Masters | explains a shipped task: Q&A session, or a one-page explainer via the `masters` skill | `masters <KEY>` |
+| Taub | self-QA when no QA engineer owns the task; never writes, the human does | `taub <KEY>` |
+
+Every per-key launcher takes `--dry-run` (print the brief, open nothing), `--new-window` and
+`--done <KEY>` (close every round's session, tab and worktrees). Names come from `team.*` in
+`config.json`.
+
+- `masters <KEY> [--page <url>]` checks out each PR head as a detached worktree in
+  `<paths.work>/masters-<KEY>/` and opens a read-only session for your questions.
+- `taub <KEY>` writes a brief and opens a session that publishes a scenario plan for your
+  approval; set `self_qa.setup_file` first.
 
 ## Never committed
 

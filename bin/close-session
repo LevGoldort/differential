@@ -4,8 +4,8 @@
   close-session <Name> [--dry-run]               stop the session, close its tab (and worktrees)
   close-session --worktree <path> [--dry-run]    only clean up a review worktree or acceptance folder
 
-<Name> is a worker, "<reviewer> PR-<n>" or "<acceptance> <KEY>" from config.json (never the orchestrator).
-For an acceptance session, processes still running inside its <acceptance>-<KEY> folder under
+<Name> is a worker, "<reviewer> PR-<n>" or "<acceptance|explainer|self_qa> <KEY>" from config.json
+(never the orchestrator). For a per-key session, processes still running inside its <name>-<KEY> folder under
 paths.work (its servers) get SIGTERM, then
 every detached, clean worktree inside the folder is removed; the folder (brief, findings) stays.
 The tab closes only if its shell passes respawn's check (login zsh under Warp, no other children). A review worktree is
@@ -30,8 +30,8 @@ sys.path.insert(0, str(BIN))
 import agent_config as cfg  # noqa: E402
 
 REVIEW_DIR = re.compile(r"^[a-z0-9-]+-review-\d+(-\d+)?$")
-CUDDY_DIR = re.compile(rf"^{re.escape(cfg.ACCEPTANCE_DIR_PREFIX)}[A-Z][A-Z0-9]+-\d+(-\d+)?$")
-CUDDY = cfg.ACCEPTANCE_RE
+CUDDY_DIR = cfg.KEYED_DIR_RE
+CUDDY = cfg.KEYED_RE
 
 
 def allowed(name):
@@ -114,7 +114,7 @@ def remove_review_worktree(path, dry, inside_cuddy=False):
 def close(name, dry):
     if not allowed(name):
         sys.exit(f"refusing {name!r}: only {', '.join(rs.TEAM)}, '{cfg.REVIEWER} PR-<n>' or "
-                 f"'{cfg.ACCEPTANCE} <KEY>' can be closed")
+                 f"'<{'|'.join(cfg.KEYED)}> <KEY>' can be closed")
     live = [d for d in rs.live_sessions_named(name) if rs.is_claude(d["pid"])]
     if len(live) != 1:
         sys.exit(f"expected one live session named {name!r}, found {len(live)}")

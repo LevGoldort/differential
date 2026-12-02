@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Open a self-QA agent for one Jira task the developer must prove in prod, in a new tab of the current Warp window.
+
+  taub <KEY>                  write <paths.work>/<self_qa>-<KEY>[-k]/brief.md and open the session
+  taub <KEY> --dry-run        write the brief to the scratch path printed, show it; open nothing
+  taub <KEY> --new-window     open via a launch config in a new window (fallback)
+  taub --done <KEY>           close every self-QA round of KEY (session, tab, folder worktrees)
+
+Reuses cuddy for the Jira fetch, branch/PR search and session plumbing.
+Needs BITBUCKET_EMAIL and BITBUCKET_TOKEN.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+BIN = pathlib.Path(__file__).resolve().parent
+
+
+def load(name, file):
+    loader = importlib.machinery.SourceFileLoader(name, str(BIN / file))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+cuddy = load("cuddy", "cuddy")
+rp = cuddy.rp
+sys.path.insert(0, str(BIN))
+import agent_config as cfg  # noqa: E402
+import warp_launch  # noqa: E402
+
+SKILL = cfg.SELF_QA_SKILL
+NAME = cfg.SELF_QA
+MAX_SLOTS = cuddy.MAX_SLOTS
+WORK = cuddy.WORK
+
+
+def slot(key, k):
+    name = f"{NAME} {key}" + ("" if k == 1 else f" #{k}")
+    folder = WORK / (f"{cfg.dir_prefix(NAME)}{key}" + ("" if k == 1 else f"-{k}"))
+    return name, folder
+
+
+def brief_md(key, issue, code):
+    body = cuddy.brief_md(key, issue, code)
+    body = body.replace(f"# {cfg.ACCEPTANCE} brief: {key}", f"# {NAME} brief: {key}", 1)
+    body = body.replace("by cuddy", "by taub", 1)
+    notes = WORK / f"{key}-selfqa.md"
+    extra = ["", "## Earlier self-QA notes", "",
+             f"- {notes}" if notes.exists() else "- none yet; write findings there when done", ""]
+    head, sep, rest = body.partition("## Code under test")
+    return head + "\n".join(extra) + "\n" + sep + rest
+
+
+def done(key, dry):
+    close = [str(BIN / "close-session")] + (["--dry-run"] if dry else [])
+    found = False
+    for k in range(1, MAX_SLOTS + 1):
+        name, folder = slot(key, k)
+        if rp.live_session_named(name):
+            found = True
+            subprocess.run(close + [name], check=False)
+        elif folder.exists():
+            found = True
+            subprocess.run(close + ["--worktree", str(folder)], check=False)
+    if not found:
+        print(f"nothing to clean up for {key}")
+
+
+def pick_slot(key):
+    for k in range(1, MAX_SLOTS + 1):
+        name, folder = slot(key, k)
+        if not folder.exists() and not rp.live_session_named(name):
+            return name, folder
+    sys.exit(f"all {MAX_SLOTS} {NAME} slots for {key} are taken; clean up old rounds first")
+
+
+def prompt(key, name, brief):
+    return f"""Use the {SKILL} skill to self-QA task {key} ({cuddy.JIRA_BROWSE}{key}).
+
+- Brief: {brief}
+- Your working folder (cwd): {brief.parent}
+
+Your session name is "{name}". Start with phase 1 (the plan page) and stop at the approval gate.
+Send "{cfg.ORCHESTRATOR}" ONE line at each point the skill says.
+"""
+
+
+def main():
+    flags = {"--dry-run", "--new-window", "--done"}
+    args = [a for a in sys.argv[1:] if a not in flags]
+    dry, new_window = "--dry-run" in sys.argv, "--new-window" in sys.argv
+    if len(args) != 1 or not cuddy.KEY_RE.match(args[0]):
+        sys.exit(__doc__)
+    key = args[0]
+    if "--done" in sys.argv:
+        return done(key, dry)
+    if not os.environ.get("BITBUCKET_EMAIL") or not os.environ.get("BITBUCKET_TOKEN"):
+        sys.exit("BITBUCKET_EMAIL and BITBUCKET_TOKEN must be set")
+
+    print(f"fetching {key} from Jira and searching repos ...", file=sys.stderr)
+    brief = brief_md(key, cuddy.fetch_jira(key), cuddy.find_code(key))
+    if dry:
+        path = pathlib.Path(tempfile.gettempdir()) / f"taub-{key}-brief.md"
+        path.write_text(brief)
+        print(f"Brief written to {path} (dry run: no session closed or opened)\n")
+        print(brief)
+        return
+
+    # A new round closes older live rounds; their folders (plan, screens) stay.
+    for k in range(1, MAX_SLOTS + 1):
+        old, _ = slot(key, k)
+        if rp.live_session_named(old):
+            subprocess.run([str(BIN / "close-session"), old], check=False)
+    name, folder = pick_slot(key)
+    folder.mkdir(parents=True)
+    (folder / "brief.md").write_text(brief)
+    (folder / "prompt.md").write_text(prompt(key, name, folder / "brief.md"))
+    command = rp.claude_command({"name": name, "prompt_file": folder / "prompt.md"})
+    if new_window:
+        warp_launch.open_tab(name, folder, command)
+    else:
+        rp.queue_autostart(folder, command)
+        rp.open_tab(folder)
+    print(f"opened {name} in {folder}")
+
+
+if __name__ == "__main__":
+    main()

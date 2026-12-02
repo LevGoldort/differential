@@ -26,6 +26,11 @@ ORCHESTRATOR = TEAM["orchestrator"]
 WORKERS = TEAM["workers"]
 REVIEWER = TEAM["reviewer"]
 ACCEPTANCE = TEAM["acceptance"]
+EXPLAINER = TEAM.get("explainer", "Masters")
+EXPLAINER_SKILL = TEAM.get("explainer_skill", "masters")
+SELF_QA = TEAM.get("self_qa", "Taub")
+SELF_QA_SKILL = TEAM.get("self_qa_skill", "taub")
+HUMAN = TEAM.get("human", "you")
 GROUP_NAME = TEAM.get("group_name", "Agent team")
 GROUP_COLOR = TEAM.get("group_color", "blue")
 
@@ -44,7 +49,19 @@ def reviewer_name(pr, k=1):
 
 REVIEWER_RE = re.compile(rf"^{re.escape(REVIEWER)} PR-\d+( #\d+)?$")
 ACCEPTANCE_RE = re.compile(rf"^{re.escape(ACCEPTANCE)} [A-Z][A-Z0-9]+-\d+( #\d+)?$")
-ACCEPTANCE_DIR_PREFIX = re.sub(r"[^a-z0-9]+", "-", ACCEPTANCE.lower()).strip("-") + "-"
+
+
+def dir_prefix(name):
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") + "-"
+
+
+ACCEPTANCE_DIR_PREFIX = dir_prefix(ACCEPTANCE)
+
+# Sessions opened per Jira key ("<Name> <KEY>"), each in a <name>-<KEY> folder under WORK.
+KEYED = [ACCEPTANCE, EXPLAINER, SELF_QA]
+_KEYED_ALT = "|".join(re.escape(n) for n in KEYED)
+KEYED_RE = re.compile(rf"^(?:{_KEYED_ALT}) [A-Z][A-Z0-9]+-\d+( #\d+)?$")
+KEYED_DIR_RE = re.compile(rf"^(?:{'|'.join(re.escape(dir_prefix(n)) for n in KEYED)})[A-Z][A-Z0-9]+-\d+(-\d+)?$")
 
 
 def handoff_path(name):
